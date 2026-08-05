@@ -2,8 +2,11 @@ package com.farmnotifier;
 
 import com.google.inject.Provides;
 import lombok.extern.slf4j.Slf4j;
+import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
+import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.ChatMessage;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
@@ -22,26 +25,19 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
 
 @Slf4j
 @PluginDescriptor(
     name = "Farm Run Notifier",
-    description = "Sends a Discord notification when your farm runs are ready to harvest.",
+    description = "Automatically detects farm runs and sends Discord notifications when patches are ready.",
     tags = {"farming", "discord", "notification", "timer", "herb", "tree"}
 )
 public class FarmNotifierPlugin extends Plugin
 {
     private static final String CONFIG_GROUP = "farmnotifier";
 
-    /**
-     * YOUR Firebase project ID — replace this with the project ID from
-     * Firebase Console → Project Settings → General → Project ID.
-     * This is the single central database all plugin users share.
-     */
+    /** Replace with your Firebase project ID from Firebase Console → Project Settings */
     private static final String FIREBASE_PROJECT_ID = "farm-runs";
 
     private static final String FIRESTORE_DOC_URL =
@@ -50,6 +46,96 @@ public class FarmNotifierPlugin extends Plugin
 
     private static final DateTimeFormatter TIME_FMT =
         DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault());
+
+    // -------------------------------------------------------------------------
+    // Patch location lookup — WorldPoint → patch name
+    // Coordinates are the centre tile of each patch.
+    // -------------------------------------------------------------------------
+
+    private static final Map<WorldPoint, String> PATCH_LOCATIONS = new LinkedHashMap<>();
+
+    static
+    {
+        // Herb patches
+        PATCH_LOCATIONS.put(new WorldPoint(3058, 3311, 0), "Falador");
+        PATCH_LOCATIONS.put(new WorldPoint(2813, 3464, 0), "Catherby");
+        PATCH_LOCATIONS.put(new WorldPoint(2670, 3374, 0), "Ardougne");
+        PATCH_LOCATIONS.put(new WorldPoint(3600, 3524, 0), "Canifis");
+        PATCH_LOCATIONS.put(new WorldPoint(2828, 3693, 0), "Trollheim");
+        PATCH_LOCATIONS.put(new WorldPoint(1737, 3555, 0), "Hosidius");
+        PATCH_LOCATIONS.put(new WorldPoint(2848, 3934, 0), "Weiss");
+        PATCH_LOCATIONS.put(new WorldPoint(1238, 3731, 0), "Farming Guild");
+        PATCH_LOCATIONS.put(new WorldPoint(3788, 2836, 0), "Harmony Island");
+
+        // Tree patches
+        PATCH_LOCATIONS.put(new WorldPoint(3193, 3231, 0), "Lumbridge");
+        PATCH_LOCATIONS.put(new WorldPoint(3004, 3373, 0), "Falador Park");
+        PATCH_LOCATIONS.put(new WorldPoint(3228, 3459, 0), "Varrock");
+        PATCH_LOCATIONS.put(new WorldPoint(2936, 3438, 0), "Taverley");
+        PATCH_LOCATIONS.put(new WorldPoint(2477, 3416, 0), "Gnome Stronghold");
+
+        // Fruit tree patches
+        PATCH_LOCATIONS.put(new WorldPoint(2490, 3446, 0), "Gnome Stronghold (fruit)");
+        PATCH_LOCATIONS.put(new WorldPoint(2860, 3432, 0), "Catherby (fruit)");
+        PATCH_LOCATIONS.put(new WorldPoint(2765, 3213, 0), "Brimhaven");
+        PATCH_LOCATIONS.put(new WorldPoint(2343, 3162, 0), "Lleyta");
+        PATCH_LOCATIONS.put(new WorldPoint(2490, 3179, 0), "Tree Gnome Village");
+        PATCH_LOCATIONS.put(new WorldPoint(1243, 3759, 0), "Farming Guild (fruit)");
+
+        // Other
+        PATCH_LOCATIONS.put(new WorldPoint(2799, 3103, 0), "Brimhaven (cactus)");
+        PATCH_LOCATIONS.put(new WorldPoint(3315, 3203, 0), "Al Kharid (cactus)");
+        PATCH_LOCATIONS.put(new WorldPoint(2966, 2977, 0), "Zeah (seaweed)");
+    }
+
+    // -------------------------------------------------------------------------
+    // Plant keyword detection — maps message keywords to FarmType
+    // -------------------------------------------------------------------------
+
+    /** Returns the FarmType detected from a planting chat message, or null if unrecognised. */
+    private static FarmType detectFarmType(String msg)
+    {
+        // Herbs — all have "seed" in the message
+        if (containsAny(msg,
+            "guam seed", "marrentill seed", "tarromin seed", "harralander seed",
+            "ranarr seed", "toadflax seed", "irit seed", "avantoe seed",
+            "kwuarm seed", "snapdragon seed", "cadantine seed", "lantadyme seed",
+            "dwarf weed seed", "torstol seed", "bloodweed seed", "wergali seed"))
+            return FarmType.HERB;
+
+        // Trees
+        if (containsAny(msg, "oak sapling", "willow sapling", "maple sapling",
+            "yew sapling", "magic sapling"))
+            return FarmType.TREE;
+
+        // Fruit trees
+        if (containsAny(msg, "apple sapling", "banana sapling", "orange sapling",
+            "curry sapling", "pineapple sapling", "papaya sapling",
+            "palm sapling", "dragonfruit sapling"))
+            return FarmType.FRUIT_TREE;
+
+        // Hardwood
+        if (containsAny(msg, "teak sapling", "mahogany sapling"))
+            return FarmType.HARDWOOD_TREE;
+
+        // Others
+        if (msg.contains("giant seaweed"))    return FarmType.SEAWEED;
+        if (msg.contains("cactus seed"))      return FarmType.CACTUS;
+        if (msg.contains("calquat sapling"))  return FarmType.CALQUAT;
+        if (msg.contains("celastrus sapling"))return FarmType.CELASTRUS;
+        if (msg.contains("redwood sapling"))  return FarmType.REDWOOD;
+
+        return null;
+    }
+
+    private static boolean containsAny(String text, String... keywords)
+    {
+        for (String kw : keywords)
+        {
+            if (text.contains(kw)) return true;
+        }
+        return false;
+    }
 
     // -------------------------------------------------------------------------
     // Injected dependencies
@@ -107,6 +193,31 @@ public class FarmNotifierPlugin extends Plugin
     }
 
     // -------------------------------------------------------------------------
+    // Auto-detect planting from chat messages
+    // -------------------------------------------------------------------------
+
+    @Subscribe
+    public void onChatMessage(ChatMessage event)
+    {
+        // Planting messages come through as GAMEMESSAGE or SPAM
+        if (event.getType() != ChatMessageType.GAMEMESSAGE
+            && event.getType() != ChatMessageType.SPAM)
+            return;
+
+        String msg = event.getMessage().toLowerCase();
+
+        // All planting messages start with "you plant the"
+        if (!msg.contains("you plant the")) return;
+
+        FarmType type = detectFarmType(msg);
+        if (type == null) return;
+
+        // Find out which patch location the player is nearest to
+        String location = findNearestPatchName();
+        startTimer(type, location);
+    }
+
+    // -------------------------------------------------------------------------
     // Local timer check — every 30 seconds
     // -------------------------------------------------------------------------
 
@@ -129,7 +240,7 @@ public class FarmNotifierPlugin extends Plugin
                 && client.getGameState() == GameState.LOGGED_IN) continue;
 
             notifiedAt.put(type, readyAt);
-            sendWebhook(buildNotificationMessage(type, readyAt));
+            sendWebhook(buildReadyMessage(type, readyAt));
         }
     }
 
@@ -147,8 +258,6 @@ public class FarmNotifierPlugin extends Plugin
             sendWebhook(buildMention() + "🌿 Farm Run Notifier test message — webhook is working!");
         }
 
-        // If the user updates their webhook URL or user ID, push the change to
-        // Firebase so the cloud checker always has the latest values.
         if ("webhookUrl".equals(event.getKey()) || "discordUserId".equals(event.getKey()))
         {
             syncAllToFirebase();
@@ -159,7 +268,14 @@ public class FarmNotifierPlugin extends Plugin
     // Public API used by the panel
     // -------------------------------------------------------------------------
 
+    /** Called by the sidebar panel Start button — no location known. */
     public void startTimer(FarmType type)
+    {
+        startTimer(type, null);
+    }
+
+    /** Called internally when auto-detection fires, with an optional patch location. */
+    public void startTimer(FarmType type, String location)
     {
         Instant readyAt = Instant.now().plusSeconds(type.getGrowMinutes() * 60L);
         activeTimers.put(type, readyAt);
@@ -170,8 +286,15 @@ public class FarmNotifierPlugin extends Plugin
 
         syncAllToFirebase();
 
-        log.debug("Timer started for {} — ready at {}",
-            type.getDisplayName(), TIME_FMT.format(readyAt));
+        // Announce the start to Discord
+        String locationPart = (location != null && !location.isBlank())
+            ? " at **" + location + "**" : "";
+        sendWebhook(buildMention()
+            + "🌱 **" + type.getDisplayName() + "** planted" + locationPart
+            + " — ready at " + TIME_FMT.format(readyAt) + ".");
+
+        log.debug("Timer started for {} (location: {}) — ready at {}",
+            type.getDisplayName(), location, TIME_FMT.format(readyAt));
     }
 
     public void resetTimer(FarmType type)
@@ -179,9 +302,7 @@ public class FarmNotifierPlugin extends Plugin
         activeTimers.remove(type);
         notifiedAt.remove(type);
         configManager.unsetConfiguration(CONFIG_GROUP, type.configKey());
-
         syncAllToFirebase();
-
         log.debug("Timer reset for {}", type.getDisplayName());
     }
 
@@ -196,38 +317,48 @@ public class FarmNotifierPlugin extends Plugin
     }
 
     // -------------------------------------------------------------------------
-    // Firebase sync
+    // Location helper
     // -------------------------------------------------------------------------
 
     /**
-     * Writes the complete current state to Firestore — all timer values plus
-     * the user's Discord webhook URL and user ID.
-     *
-     * The cloud checker reads these values so it can send the correct
-     * Discord notification for each user without any manual configuration.
-     *
-     * Security: documents are write-only from the public. Only the server-side
-     * GitHub Actions service account can read them.
+     * Finds the name of the nearest known farming patch to the player's
+     * current position. Returns null if no patch is within 15 tiles,
+     * or if the player is not logged in.
      */
+    private String findNearestPatchName()
+    {
+        if (client.getGameState() != GameState.LOGGED_IN) return null;
+        if (client.getLocalPlayer() == null) return null;
+
+        WorldPoint playerPos = client.getLocalPlayer().getWorldLocation();
+        String nearest = null;
+        int nearestDist = Integer.MAX_VALUE;
+
+        for (Map.Entry<WorldPoint, String> entry : PATCH_LOCATIONS.entrySet())
+        {
+            int dist = entry.getKey().distanceTo(playerPos);
+            if (dist < nearestDist)
+            {
+                nearestDist = dist;
+                nearest = entry.getValue();
+            }
+        }
+
+        // Only return a location if we're within 15 tiles of a known patch
+        return nearestDist <= 15 ? nearest : null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Firebase sync
+    // -------------------------------------------------------------------------
+
     private void syncAllToFirebase()
     {
-        if (FIREBASE_PROJECT_ID.equals("YOUR-FIREBASE-PROJECT-ID"))
-        {
-            log.debug("Firebase project ID not set — skipping cloud sync.");
-            return;
-        }
-
         String webhookUrl = config.webhookUrl();
-        if (webhookUrl == null || webhookUrl.isBlank())
-        {
-            log.debug("No webhook URL configured — skipping cloud sync.");
-            return;
-        }
+        if (webhookUrl == null || webhookUrl.isBlank()) return;
 
-        // Build the Firestore fields JSON
         StringBuilder fields = new StringBuilder("{\"fields\":{");
 
-        // Always write webhook URL and user ID so the checker has them
         fields.append("\"discord_webhook_url\":{\"stringValue\":\"")
               .append(escapeJson(webhookUrl)).append("\"},");
 
@@ -235,7 +366,6 @@ public class FarmNotifierPlugin extends Plugin
         fields.append("\"discord_user_id\":{\"stringValue\":\"")
               .append(userId != null ? escapeJson(userId) : "").append("\"},");
 
-        // Write each farm type timer
         for (FarmType type : FarmType.values())
         {
             Instant readyAt = activeTimers.get(type);
@@ -251,7 +381,6 @@ public class FarmNotifierPlugin extends Plugin
             }
         }
 
-        // Remove trailing comma and close
         fields.deleteCharAt(fields.length() - 1);
         fields.append("}}");
 
@@ -262,10 +391,7 @@ public class FarmNotifierPlugin extends Plugin
             fields.toString()
         );
 
-        Request request = new Request.Builder()
-            .url(url)
-            .patch(body)
-            .build();
+        Request request = new Request.Builder().url(url).patch(body).build();
 
         okHttpClient.newCall(request).enqueue(new Callback()
         {
@@ -282,8 +408,6 @@ public class FarmNotifierPlugin extends Plugin
                 {
                     if (!response.isSuccessful())
                         log.error("Firebase PATCH HTTP {}: {}", response.code(), response.message());
-                    else
-                        log.debug("Firebase sync successful for user key: {}", userKey);
                 }
             }
         });
@@ -296,11 +420,7 @@ public class FarmNotifierPlugin extends Plugin
     private void sendWebhook(String message)
     {
         String url = config.webhookUrl();
-        if (url == null || url.isBlank())
-        {
-            log.warn("No Discord webhook URL configured.");
-            return;
-        }
+        if (url == null || url.isBlank()) return;
 
         String json = "{\"content\": \"" + escapeJson(message) + "\"}";
 
@@ -335,17 +455,23 @@ public class FarmNotifierPlugin extends Plugin
     // Helpers
     // -------------------------------------------------------------------------
 
-    /**
-     * Returns a persistent UUID for this user, generating one if none exists.
-     * Stored in ConfigManager so it survives restarts.
-     */
+    private String buildReadyMessage(FarmType type, Instant readyAt)
+    {
+        return buildMention() + "🌿 **" + type.getDisplayName() + "** are ready to harvest! "
+            + "(Timer expired at " + TIME_FMT.format(readyAt) + ")";
+    }
+
+    private String buildMention()
+    {
+        String userId = config.discordUserId();
+        return (userId != null && !userId.isBlank()) ? "<@" + userId.trim() + "> " : "";
+    }
+
     private String getOrCreateUserKey()
     {
         String existing = configManager.getConfiguration(CONFIG_GROUP, "userKey");
-        if (existing != null && !existing.isBlank())
-        {
-            return existing.trim();
-        }
+        if (existing != null && !existing.isBlank()) return existing.trim();
+
         String newKey = UUID.randomUUID().toString();
         configManager.setConfiguration(CONFIG_GROUP, "userKey", newKey);
         log.info("Generated new Farm Run Notifier user key: {}", newKey);
@@ -369,18 +495,6 @@ public class FarmNotifierPlugin extends Plugin
         }
     }
 
-    private String buildNotificationMessage(FarmType type, Instant readyAt)
-    {
-        return buildMention() + "🌿 **" + type.getDisplayName() + "** are ready to harvest! "
-            + "(Timer expired at " + TIME_FMT.format(readyAt) + ")";
-    }
-
-    private String buildMention()
-    {
-        String userId = config.discordUserId();
-        return (userId != null && !userId.isBlank()) ? "<@" + userId.trim() + "> " : "";
-    }
-
     private boolean isNotificationEnabled(FarmType type)
     {
         switch (type)
@@ -398,7 +512,6 @@ public class FarmNotifierPlugin extends Plugin
         }
     }
 
-    /** Escapes characters that would break a JSON string value. */
     private static String escapeJson(String s)
     {
         return s.replace("\\", "\\\\")

@@ -224,8 +224,8 @@ public class FarmNotifierPlugin extends Plugin
         String json = "{\"content\": \"" + safeMessage + "\"}";
 
         RequestBody body = RequestBody.create(
-                json,
-                MediaType.get("application/json; charset=utf-8")
+                MediaType.get("application/json; charset=utf-8"),
+                json
         );
 
         Request request = new Request.Builder()

@@ -155,13 +155,19 @@ def clear_timer_field(user_key: str, field_name: str, token: str):
 
 def send_discord_webhook(webhook_url: str, message: str):
     """POST a message to a Discord webhook."""
+    webhook_url = webhook_url.strip()
     body = json.dumps({"content": message}).encode()
     req = urllib.request.Request(webhook_url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "FarmRunNotifier/1.0 (RuneLite Plugin)")
 
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f"    Discord notified (HTTP {resp.status}).")
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        print(f"    Discord webhook failed: HTTP {e.code} {e.reason}")
+        print(f"    Discord response body: {error_body}")
     except Exception as e:
         print(f"    Discord webhook failed: {e}")
 

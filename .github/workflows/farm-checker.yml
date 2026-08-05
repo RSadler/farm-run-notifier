@@ -1,0 +1,27 @@
+name: Farm Run Checker
+
+on:
+  schedule:
+    # Checks all users' timers every 10 minutes, 24/7
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    # Allows manual trigger from the GitHub Actions tab for testing
+
+jobs:
+  check-timers:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check all users' farm timers and notify Discord
+        env:
+          FIREBASE_PROJECT_ID:      ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: python scripts/farm_checker.py

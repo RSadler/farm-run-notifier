@@ -14,7 +14,7 @@ public interface FarmNotifierConfig extends Config
 
     @ConfigSection(
         name = "Discord",
-        description = "Settings for the Discord webhook",
+        description = "Settings for Discord notifications",
         position = 0
     )
     String discordSection = "discord";
@@ -33,11 +33,11 @@ public interface FarmNotifierConfig extends Config
     @ConfigItem(
         keyName = "webhookUrl",
         name = "Webhook URL",
-        description = "Paste your Discord channel webhook URL here. "
+        description = "Your Discord channel webhook URL. "
             + "Create one in: Channel Settings → Integrations → Webhooks → New Webhook.",
         section = discordSection,
         position = 0,
-        secret = true  // hides the value in the config panel UI
+        secret = true
     )
     default String webhookUrl()
     {
@@ -60,8 +60,8 @@ public interface FarmNotifierConfig extends Config
     @ConfigItem(
         keyName = "notifyOnlyWhenLoggedOut",
         name = "Only notify when offline",
-        description = "If checked, Discord messages are only sent when you are NOT currently logged in. "
-            + "Useful if you prefer the in-game sound alert while playing.",
+        description = "If enabled, in-client notifications are suppressed while you are logged in. "
+            + "Cloud notifications always fire regardless of this setting.",
         section = discordSection,
         position = 2
     )
@@ -73,7 +73,7 @@ public interface FarmNotifierConfig extends Config
     @ConfigItem(
         keyName = "sendTestMessage",
         name = "Send test message",
-        description = "Toggle this on then off to fire a test webhook and confirm everything is connected.",
+        description = "Toggle on then off to fire a test webhook and confirm everything is connected.",
         section = discordSection,
         position = 3
     )

@@ -1,10 +1,8 @@
 name: Farm Run Checker
 
-on:
-  schedule:
-    # Checks all users' timers every 10 minutes, 24/7
-    - cron: '*/5 * * * *'
-  workflow_dispatch:
+  on:
+    workflow_dispatch:
+ 
     # Allows manual trigger from the GitHub Actions tab for testing
 
 jobs:

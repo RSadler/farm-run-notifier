@@ -2,17 +2,16 @@ package com.farmnotifier;
 
 import com.google.inject.Provides;
 import java.awt.image.BufferedImage;
+import java.awt.image.RenderedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import javax.imageio.ImageIO;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.Getter;
@@ -28,9 +27,11 @@ import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.DrawManager;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.util.ImageUtil;
 import okhttp3.MediaType;
+import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -271,6 +272,7 @@ public class FarmNotifierPlugin extends Plugin
     @Inject private ConfigManager configManager;
     @Inject private FarmNotifierConfig config;
     @Inject private OkHttpClient okHttpClient;
+    @Inject private DrawManager drawManager;
 
     private FarmNotifierPanel panel;
     private NavigationButton navButton;
@@ -607,7 +609,14 @@ public class FarmNotifierPlugin extends Plugin
         ps.warningSent = false;
         savePatchState(ps);
         syncToFirebase();
-        sendDiscordWebhook(buildStartMessage(ps));
+        if (config.sendScreenshotOnPlant())
+        {
+            sendDiscordWebhookWithScreenshot(buildStartMessage(ps));
+        }
+        else
+        {
+            sendDiscordWebhook(buildStartMessage(ps));
+        }
         log.info("Timer started: {} — ready in {} min", ps.displayName, ps.farmType.getGrowthMinutes());
     }
 
@@ -712,26 +721,7 @@ public class FarmNotifierPlugin extends Plugin
 
     private boolean isNotifyEnabled(FarmType type)
     {
-        switch (type)
-        {
-            case HERB:          return config.notifyHerbs();
-            case TREE:          return config.notifyTrees();
-            case FRUIT_TREE:    return config.notifyFruitTrees();
-            case HARDWOOD_TREE: return config.notifyHardwood();
-            case SEAWEED:       return config.notifySeaweed();
-            case CACTUS:        return config.notifyCactus();
-            case CALQUAT:       return config.notifyCalquat();
-            case CRYSTAL_TREE:  return config.notifyCelastrus(); // reuse
-            case CELASTRUS:     return config.notifyCelastrus();
-            case REDWOOD:       return config.notifyRedwood();
-            case HOPS:          return config.notifyHops();
-            case FLOWER:        return config.notifyFlower();
-            case ALLOTMENT:     return config.notifyAllotment();
-            case BUSH:          return config.notifyBush();
-            case MUSHROOM:      return config.notifyMushroom();
-            case BELLADONNA:    return config.notifyBelladonna();
-            default:            return false;
-        }
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -765,6 +755,70 @@ public class FarmNotifierPlugin extends Plugin
     // Discord webhook
     // -------------------------------------------------------------------------
 
+    /** Captures the next rendered game frame and sends it to Discord with the message. */
+    private void sendDiscordWebhookWithScreenshot(String message)
+    {
+        String webhookUrl = config.webhookUrl().trim();
+        if (webhookUrl.isEmpty()) return;
+
+        drawManager.requestNextFrameListener(image ->
+        {
+            // Capture image bytes on the render thread — keep this fast, no network calls here
+            byte[] imageBytes = null;
+            try
+            {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                ImageIO.write((RenderedImage) image, "png", baos);
+                imageBytes = baos.toByteArray();
+            }
+            catch (Exception e)
+            {
+                log.warn("Failed to capture screenshot: {}", e.getMessage());
+            }
+
+            // Hand off to a background thread for the HTTP upload
+            final byte[] finalBytes = imageBytes;
+            new Thread(() ->
+            {
+                if (finalBytes == null)
+                {
+                    sendDiscordWebhook(message);
+                    return;
+                }
+                try
+                {
+                    RequestBody multipart = new MultipartBody.Builder()
+                            .setType(MultipartBody.FORM)
+                            .addFormDataPart("payload_json", null,
+                                    RequestBody.create(JSON_TYPE,
+                                            "{\"content\":\"" + escapeJson(message) + "\"}"))
+                            .addFormDataPart("file[0]", "farm_patch.png",
+                                    RequestBody.create(MediaType.parse("image/png"), finalBytes))
+                            .build();
+
+                    Request request = new Request.Builder()
+                            .url(webhookUrl)
+                            .post(multipart)
+                            .build();
+
+                    try (Response response = okHttpClient.newCall(request).execute())
+                    {
+                        if (!response.isSuccessful())
+                        {
+                            log.warn("Discord screenshot webhook HTTP {} — falling back to text", response.code());
+                            sendDiscordWebhook(message);
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    log.warn("Screenshot upload failed, sending text only: {}", e.getMessage());
+                    sendDiscordWebhook(message);
+                }
+            }, "FarmNotifier-Screenshot-Upload").start();
+        });
+    }
+
     private void sendDiscordWebhook(String message)
     {
         String webhookUrl = config.webhookUrl().trim();
@@ -773,25 +827,21 @@ public class FarmNotifierPlugin extends Plugin
         new Thread(() -> {
             try
             {
-                byte[] body = ("{\"content\":\"" + escapeJson(message) + "\"}").getBytes(StandardCharsets.UTF_8);
-                HttpURLConnection conn = (HttpURLConnection) new URL(webhookUrl).openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setRequestProperty("User-Agent", "FarmRunNotifier/1.0");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                try (OutputStream os = conn.getOutputStream())
+                RequestBody body = RequestBody.create(JSON_TYPE,
+                        "{\"content\":\"" + escapeJson(message) + "\"}");
+                Request request = new Request.Builder()
+                        .url(webhookUrl)
+                        .post(body)
+                        .build();
+                try (Response response = okHttpClient.newCall(request).execute())
                 {
-                    os.write(body);
-                }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300)
-                {
-                    log.warn("Discord webhook returned HTTP {}", code);
+                    if (!response.isSuccessful())
+                    {
+                        log.warn("Discord webhook returned HTTP {}", response.code());
+                    }
                 }
             }
-            catch (IOException e)
+            catch (Exception e)
             {
                 log.warn("Failed to send Discord webhook: {}", e.getMessage());
             }

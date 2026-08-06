@@ -1,6 +1,21 @@
 package com.farmnotifier;
 
 import com.google.inject.Provides;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import javax.inject.Inject;
+import javax.swing.SwingUtilities;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
@@ -12,129 +27,239 @@ import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
-import net.runelite.client.task.Schedule;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.util.ImageUtil;
-import okhttp3.*;
-
-import javax.inject.Inject;
-import java.awt.image.BufferedImage;
-import java.io.IOException;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
-import java.util.*;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 
 @Slf4j
 @PluginDescriptor(
-    name = "Farm Run Notifier",
-    description = "Automatically detects farm runs and sends Discord notifications when patches are ready.",
-    tags = {"farming", "discord", "notification", "timer", "herb", "tree"}
+        name = "Farm Run Notifier",
+        description = "Tracks farm run timers and sends Discord notifications when patches are ready to harvest.",
+        tags = {"farming", "discord", "notification", "timer", "herb", "tree", "allotment", "hops"}
 )
 public class FarmNotifierPlugin extends Plugin
 {
-    private static final String CONFIG_GROUP = "farmnotifier";
+    // -------------------------------------------------------------------------
+    // Constants
+    // -------------------------------------------------------------------------
 
-    /** Replace with your Firebase project ID from Firebase Console → Project Settings */
     private static final String FIREBASE_PROJECT_ID = "farm-runs";
-
-    private static final String FIRESTORE_DOC_URL =
-        "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID
-        + "/databases/(default)/documents/farmtimers/%s";
-
-    private static final DateTimeFormatter TIME_FMT =
-        DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault());
+    private static final String CONFIG_GROUP = "farmnotifier";
+    private static final int NEARBY_TILES = 15;
 
     // -------------------------------------------------------------------------
-    // Patch location lookup — WorldPoint → patch name
-    // Coordinates are the centre tile of each patch.
+    // Patch health status
     // -------------------------------------------------------------------------
 
-    private static final Map<WorldPoint, String> PATCH_LOCATIONS = new LinkedHashMap<>();
+    public enum HealthStatus { HEALTHY, DISEASED, DEAD }
+
+    // -------------------------------------------------------------------------
+    // Per-patch state
+    // -------------------------------------------------------------------------
+
+    public static class PatchState
+    {
+        public final String patchKey;      // e.g. "falador_herb"
+        public final String displayName;   // e.g. "Falador Herb Patch"
+        public final FarmType farmType;
+        public long readyAt;               // epoch ms; 0 = no active timer
+        public HealthStatus health = HealthStatus.HEALTHY;
+        public boolean warningSent = false;
+
+        public PatchState(String patchKey, String displayName, FarmType farmType)
+        {
+            this.patchKey = patchKey;
+            this.displayName = displayName;
+            this.farmType = farmType;
+        }
+
+        public boolean isActive() { return readyAt > 0; }
+    }
+
+    // -------------------------------------------------------------------------
+    // Patch registry — every known farming patch in the game
+    // -------------------------------------------------------------------------
+
+    /** Maps WorldPoint → patchKey */
+    private static final Map<WorldPoint, String> LOCATION_INDEX = new HashMap<>();
+
+    /** Maps patchKey → PatchState (definition + live state) */
+    @Getter
+    private final Map<String, PatchState> patchRegistry = new LinkedHashMap<>();
 
     static
     {
+        // Format: register(WorldPoint, patchKey, displayName, FarmType)
         // Herb patches
-        PATCH_LOCATIONS.put(new WorldPoint(3058, 3311, 0), "Falador");
-        PATCH_LOCATIONS.put(new WorldPoint(2813, 3464, 0), "Catherby");
-        PATCH_LOCATIONS.put(new WorldPoint(2670, 3374, 0), "Ardougne");
-        PATCH_LOCATIONS.put(new WorldPoint(3600, 3524, 0), "Canifis");
-        PATCH_LOCATIONS.put(new WorldPoint(2828, 3693, 0), "Trollheim");
-        PATCH_LOCATIONS.put(new WorldPoint(1737, 3555, 0), "Hosidius");
-        PATCH_LOCATIONS.put(new WorldPoint(2848, 3934, 0), "Weiss");
-        PATCH_LOCATIONS.put(new WorldPoint(1238, 3731, 0), "Farming Guild");
-        PATCH_LOCATIONS.put(new WorldPoint(3788, 2836, 0), "Harmony Island");
+        reg(3058, 3307, "falador_herb",        "Falador Herb Patch",         FarmType.HERB);
+        reg(2670, 3374, "ardougne_herb",       "Ardougne Herb Patch",        FarmType.HERB);
+        reg(2813, 3463, "catherby_herb",       "Catherby Herb Patch",        FarmType.HERB);
+        reg(3600, 3525, "morytania_herb",      "Morytania Herb Patch",       FarmType.HERB);
+        reg(1738, 3552, "hosidius_herb",       "Hosidius Herb Patch",        FarmType.HERB);
+        reg(2826, 3694, "troll_herb",          "Troll Stronghold Herb Patch",FarmType.HERB);
+        reg(2848, 3934, "weiss_herb",          "Weiss Herb Patch",           FarmType.HERB);
+        reg(1238, 3726, "guild_herb",          "Farming Guild Herb Patch",   FarmType.HERB);
 
         // Tree patches
-        PATCH_LOCATIONS.put(new WorldPoint(3193, 3231, 0), "Lumbridge");
-        PATCH_LOCATIONS.put(new WorldPoint(3004, 3373, 0), "Falador Park");
-        PATCH_LOCATIONS.put(new WorldPoint(3228, 3459, 0), "Varrock");
-        PATCH_LOCATIONS.put(new WorldPoint(2936, 3438, 0), "Taverley");
-        PATCH_LOCATIONS.put(new WorldPoint(2477, 3416, 0), "Gnome Stronghold");
+        reg(3193, 3231, "lumbridge_tree",      "Lumbridge Tree Patch",       FarmType.TREE);
+        reg(3228, 3459, "varrock_tree",        "Varrock Tree Patch",         FarmType.TREE);
+        reg(2994, 3317, "falador_tree",        "Falador Tree Patch",         FarmType.TREE);
+        reg(2936, 3436, "taverley_tree",       "Taverley Tree Patch",        FarmType.TREE);
+        reg(2477, 3416, "gnome_tree",          "Gnome Stronghold Tree Patch",FarmType.TREE);
+        reg(1232, 3740, "guild_tree",          "Farming Guild Tree Patch",   FarmType.TREE);
 
         // Fruit tree patches
-        PATCH_LOCATIONS.put(new WorldPoint(2490, 3446, 0), "Gnome Stronghold (fruit)");
-        PATCH_LOCATIONS.put(new WorldPoint(2860, 3432, 0), "Catherby (fruit)");
-        PATCH_LOCATIONS.put(new WorldPoint(2765, 3213, 0), "Brimhaven");
-        PATCH_LOCATIONS.put(new WorldPoint(2343, 3162, 0), "Lleyta");
-        PATCH_LOCATIONS.put(new WorldPoint(2490, 3179, 0), "Tree Gnome Village");
-        PATCH_LOCATIONS.put(new WorldPoint(1243, 3759, 0), "Farming Guild (fruit)");
+        reg(2472, 3444, "gnome_fruit",         "Gnome Stronghold Fruit Tree",FarmType.FRUIT_TREE);
+        reg(2860, 3432, "catherby_fruit",      "Catherby Fruit Tree Patch",  FarmType.FRUIT_TREE);
+        reg(2765, 3213, "brimhaven_fruit",     "Brimhaven Fruit Tree Patch", FarmType.FRUIT_TREE);
+        reg(2343, 3161, "lleyta_fruit",        "Lleyta Fruit Tree Patch",    FarmType.FRUIT_TREE);
+        reg(2490, 3178, "village_fruit",       "Tree Gnome Village Fruit Tree",FarmType.FRUIT_TREE);
+        reg(1242, 3758, "guild_fruit",         "Farming Guild Fruit Tree",   FarmType.FRUIT_TREE);
 
-        // Other
-        PATCH_LOCATIONS.put(new WorldPoint(2799, 3103, 0), "Brimhaven (cactus)");
-        PATCH_LOCATIONS.put(new WorldPoint(3315, 3203, 0), "Al Kharid (cactus)");
-        PATCH_LOCATIONS.put(new WorldPoint(2966, 2977, 0), "Zeah (seaweed)");
+        // Hardwood tree patches (Fossil Island + Mos Le'Harmless)
+        reg(3722, 3807, "fossil_hardwood_1",   "Fossil Island Hardwood (1)", FarmType.HARDWOOD_TREE);
+        reg(3729, 3807, "fossil_hardwood_2",   "Fossil Island Hardwood (2)", FarmType.HARDWOOD_TREE);
+        reg(3744, 2973, "harmony_hardwood",    "Mos Le'Harmless Hardwood",   FarmType.HARDWOOD_TREE);
+
+        // Seaweed patches (underwater Fossil Island)
+        reg(3741, 10273, "fossil_seaweed_1",   "Fossil Island Seaweed (1)",  FarmType.SEAWEED);
+        reg(3739, 10273, "fossil_seaweed_2",   "Fossil Island Seaweed (2)",  FarmType.SEAWEED);
+
+        // Cactus patches
+        reg(3312, 3201, "alkharid_cactus",     "Al Kharid Cactus Patch",     FarmType.CACTUS);
+        reg(1265, 3740, "guild_cactus",        "Farming Guild Cactus Patch", FarmType.CACTUS);
+
+        // Calquat
+        reg(2796, 3101, "taibwo_calquat",      "Tai Bwo Wannai Calquat",     FarmType.CALQUAT);
+
+        // Crystal tree
+        reg(3295, 6049, "prifddinas_crystal",  "Prifddinas Crystal Tree",    FarmType.CRYSTAL_TREE);
+
+        // Celastrus
+        reg(1244, 3759, "guild_celastrus",     "Farming Guild Celastrus",    FarmType.CELASTRUS);
+
+        // Redwood
+        reg(1236, 3758, "guild_redwood",       "Farming Guild Redwood",      FarmType.REDWOOD);
+
+        // Hops patches
+        reg(3227, 3315, "lumbridge_hops",      "Lumbridge Hops Patch",       FarmType.HOPS);
+        reg(2574, 3102, "yanille_hops",        "Yanille Hops Patch",         FarmType.HOPS);
+        reg(2667, 3523, "seers_hops",          "Seers Village Hops Patch",   FarmType.HOPS);
+        reg(2810, 3336, "entrana_hops",        "Entrana Hops Patch",         FarmType.HOPS);
+
+        // Flower patches
+        reg(2976, 3313, "rimmington_flower",   "Rimmington Flower Patch",    FarmType.FLOWER);
+        reg(2662, 3375, "ardougne_flower",     "Ardougne Flower Patch",      FarmType.FLOWER);
+        reg(3057, 3308, "falador_flower",      "Falador Flower Patch",       FarmType.FLOWER);
+        reg(2809, 3462, "catherby_flower",     "Catherby Flower Patch",      FarmType.FLOWER);
+        reg(3601, 3523, "morytania_flower",    "Morytania Flower Patch",     FarmType.FLOWER);
+        reg(1261, 3729, "guild_flower",        "Farming Guild Flower Patch", FarmType.FLOWER);
+
+        // Allotment patches (representative centre of each location)
+        reg(2975, 3314, "rimmington_allot",    "Rimmington Allotment",       FarmType.ALLOTMENT);
+        reg(3082, 3259, "draynor_allot",       "Draynor Allotment",          FarmType.ALLOTMENT);
+        reg(3056, 3309, "falador_allot",       "Falador Allotment",          FarmType.ALLOTMENT);
+        reg(2663, 3374, "ardougne_allot",      "Ardougne Allotment",         FarmType.ALLOTMENT);
+        reg(2808, 3465, "catherby_allot",      "Catherby Allotment",         FarmType.ALLOTMENT);
+        reg(3599, 3523, "morytania_allot",     "Morytania Allotment",        FarmType.ALLOTMENT);
+        reg(1271, 3729, "guild_allot",         "Farming Guild Allotment",    FarmType.ALLOTMENT);
+        reg(3794, 2836, "harmony_allot",       "Harmony Island Allotment",   FarmType.ALLOTMENT);
+
+        // Bush patches
+        reg(2974, 3315, "rimmington_bush",     "Rimmington Bush Patch",      FarmType.BUSH);
+        reg(2664, 3374, "ardougne_bush",       "Ardougne Bush Patch",        FarmType.BUSH);
+        reg(2590, 3863, "etceteria_bush",      "Etceteria Bush Patch",       FarmType.BUSH);
+        reg(3228, 3458, "varrock_bush",        "Varrock Bush Patch",         FarmType.BUSH);
+        reg(1231, 3732, "guild_bush",          "Farming Guild Bush Patch",   FarmType.BUSH);
+
+        // Mushroom
+        reg(3452, 3473, "morytania_mushroom",  "Morytania Mushroom Patch",   FarmType.MUSHROOM);
+
+        // Belladonna
+        reg(3088, 3358, "draynor_belladonna",  "Draynor Manor Belladonna",   FarmType.BELLADONNA);
+    }
+
+    /** Registers a patch in both the registry and location index. */
+    private static void reg(int x, int y, String key, String name, FarmType type)
+    {
+        reg(x, y, 0, key, name, type);
+    }
+
+    private static void reg(int x, int y, int plane, String key, String name, FarmType type)
+    {
+        LOCATION_INDEX.put(new WorldPoint(x, y, plane), key);
+        // PatchState will be populated per-instance in startUp()
+        // We store a prototype here so the registry order is correct.
+        // Actual instances created in startUp().
     }
 
     // -------------------------------------------------------------------------
-    // Plant keyword detection — maps message keywords to FarmType
+    // Plant keyword → FarmType detection
     // -------------------------------------------------------------------------
 
-    /** Returns the FarmType detected from a planting chat message, or null if unrecognised. */
-    private static FarmType detectFarmType(String msg)
+    private static final Map<String, FarmType> PLANT_KEYWORDS = new HashMap<>();
+    static
     {
-        // Herbs — all have "seed" in the message
-        if (containsAny(msg,
-            "guam seed", "marrentill seed", "tarromin seed", "harralander seed",
-            "ranarr seed", "toadflax seed", "irit seed", "avantoe seed",
-            "kwuarm seed", "snapdragon seed", "cadantine seed", "lantadyme seed",
-            "dwarf weed seed", "torstol seed", "bloodweed seed", "wergali seed"))
-            return FarmType.HERB;
+        // Herbs
+        for (String s : new String[]{
+                "ranarr", "snapdragon", "toadflax", "kwuarm", "cadantine", "lantadyme",
+                "dwarf weed", "avantoe", "irit", "harralander", "guam", "marrentill",
+                "tarromin", "torstol", "bloodweed", "spirit weed", "arbuck", "wergali",
+                "kronos", "golpar", "herb seed"
+        }) PLANT_KEYWORDS.put(s, FarmType.HERB);
 
         // Trees
-        if (containsAny(msg, "oak sapling", "willow sapling", "maple sapling",
-            "yew sapling", "magic sapling"))
-            return FarmType.TREE;
+        for (String s : new String[]{"oak sapling", "willow sapling", "maple sapling",
+                "yew sapling", "magic sapling"})
+            PLANT_KEYWORDS.put(s, FarmType.TREE);
 
         // Fruit trees
-        if (containsAny(msg, "apple sapling", "banana sapling", "orange sapling",
-            "curry sapling", "pineapple sapling", "papaya sapling",
-            "palm sapling", "dragonfruit sapling"))
-            return FarmType.FRUIT_TREE;
+        for (String s : new String[]{"apple", "banana", "orange", "curry", "pineapple",
+                "papaya", "palm", "dragonfruit"})
+            PLANT_KEYWORDS.put(s, FarmType.FRUIT_TREE);
 
         // Hardwood
-        if (containsAny(msg, "teak sapling", "mahogany sapling"))
-            return FarmType.HARDWOOD_TREE;
+        for (String s : new String[]{"teak", "mahogany"})
+            PLANT_KEYWORDS.put(s, FarmType.HARDWOOD_TREE);
 
-        // Others
-        if (msg.contains("giant seaweed"))    return FarmType.SEAWEED;
-        if (msg.contains("cactus seed"))      return FarmType.CACTUS;
-        if (msg.contains("calquat sapling"))  return FarmType.CALQUAT;
-        if (msg.contains("celastrus sapling"))return FarmType.CELASTRUS;
-        if (msg.contains("redwood sapling"))  return FarmType.REDWOOD;
+        // Seaweed
+        PLANT_KEYWORDS.put("seaweed spore", FarmType.SEAWEED);
+        PLANT_KEYWORDS.put("giant seaweed", FarmType.SEAWEED);
 
-        return null;
-    }
+        // Hops
+        for (String s : new String[]{"barley", "hammerstone", "asgarnian", "jute",
+                "yanillian", "krandorian", "wildblood"})
+            PLANT_KEYWORDS.put(s, FarmType.HOPS);
 
-    private static boolean containsAny(String text, String... keywords)
-    {
-        for (String kw : keywords)
-        {
-            if (text.contains(kw)) return true;
-        }
-        return false;
+        // Flowers
+        for (String s : new String[]{"marigold", "rosemary", "nasturtium", "woad", "limpwurt"})
+            PLANT_KEYWORDS.put(s, FarmType.FLOWER);
+
+        // Allotments
+        for (String s : new String[]{"potato", "onion", "cabbage", "tomato", "sweetcorn",
+                "strawberry", "watermelon", "snape grass"})
+            PLANT_KEYWORDS.put(s, FarmType.ALLOTMENT);
+
+        // Bushes
+        for (String s : new String[]{"redberry", "cadavaberry", "dwellberry", "jangerberry",
+                "whiteberry", "poison ivy"})
+            PLANT_KEYWORDS.put(s, FarmType.BUSH);
+
+        // Specific patches
+        PLANT_KEYWORDS.put("mushroom spore", FarmType.MUSHROOM);
+        PLANT_KEYWORDS.put("morchella", FarmType.MUSHROOM);
+        PLANT_KEYWORDS.put("belladonna", FarmType.BELLADONNA);
+        PLANT_KEYWORDS.put("nightshade", FarmType.BELLADONNA);
+        PLANT_KEYWORDS.put("cactus seed", FarmType.CACTUS);
+        PLANT_KEYWORDS.put("calquat", FarmType.CALQUAT);
+        PLANT_KEYWORDS.put("crystal sapling", FarmType.CRYSTAL_TREE);
+        PLANT_KEYWORDS.put("celastrus", FarmType.CELASTRUS);
+        PLANT_KEYWORDS.put("redwood sapling", FarmType.REDWOOD);
     }
 
     // -------------------------------------------------------------------------
@@ -144,21 +269,13 @@ public class FarmNotifierPlugin extends Plugin
     @Inject private Client client;
     @Inject private ClientToolbar clientToolbar;
     @Inject private ConfigManager configManager;
-    @Inject private OkHttpClient okHttpClient;
     @Inject private FarmNotifierConfig config;
-
-    // -------------------------------------------------------------------------
-    // State
-    // -------------------------------------------------------------------------
-
-    private final Map<FarmType, Instant> activeTimers = new EnumMap<>(FarmType.class);
-    private final Map<FarmType, Instant> notifiedAt   = new EnumMap<>(FarmType.class);
-
-    /** Auto-generated UUID that uniquely identifies this user in the database. */
-    private String userKey;
+    @Inject private OkHttpClient okHttpClient;
 
     private FarmNotifierPanel panel;
     private NavigationButton navButton;
+    private javax.swing.Timer swingTimer;
+    private String userKey;
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -168,334 +285,432 @@ public class FarmNotifierPlugin extends Plugin
     protected void startUp()
     {
         userKey = getOrCreateUserKey();
-        loadTimersFromConfig();
 
-        panel = new FarmNotifierPanel(this);
+        // Populate patch registry instances
+        // We define an ordered list so the panel shows patches in logical order.
+        buildRegistry();
 
+        // Load saved state from ConfigManager
+        loadSavedState();
+
+        // Build sidebar panel
+        panel = new FarmNotifierPanel(this, config);
+        final BufferedImage icon = ImageUtil.loadImageResource(getClass(), "/farming_icon.png");
         navButton = NavigationButton.builder()
-            .tooltip("Farm Run Notifier")
-            .icon(loadIcon())
-            .priority(7)
-            .panel(panel)
-            .build();
-
+                .tooltip("Farm Run Notifier")
+                .icon(icon)
+                .priority(6)
+                .panel(panel)
+                .build();
         clientToolbar.addNavigation(navButton);
+
+        // Tick every second to update countdown labels and check warnings
+        swingTimer = new javax.swing.Timer(1000, e -> onTick());
+        swingTimer.start();
+
         log.info("Farm Run Notifier started. User key: {}", userKey);
     }
 
     @Override
     protected void shutDown()
     {
+        if (swingTimer != null)
+        {
+            swingTimer.stop();
+        }
         clientToolbar.removeNavigation(navButton);
-        if (panel != null) panel.shutdown();
-        activeTimers.clear();
-        notifiedAt.clear();
+        saveAllState();
+        log.info("Farm Run Notifier stopped.");
     }
 
     // -------------------------------------------------------------------------
-    // Auto-detect planting from chat messages
+    // Registry builder
+    // -------------------------------------------------------------------------
+
+    private void buildRegistry()
+    {
+        patchRegistry.clear();
+        // Register in display order by iterating through the location index
+        // We use the static block's ordering by re-enumerating known keys.
+        registerPatch("falador_herb",        "Falador Herb Patch",          FarmType.HERB);
+        registerPatch("ardougne_herb",       "Ardougne Herb Patch",         FarmType.HERB);
+        registerPatch("catherby_herb",       "Catherby Herb Patch",         FarmType.HERB);
+        registerPatch("morytania_herb",      "Morytania Herb Patch",        FarmType.HERB);
+        registerPatch("hosidius_herb",       "Hosidius Herb Patch",         FarmType.HERB);
+        registerPatch("troll_herb",          "Troll Stronghold Herb Patch", FarmType.HERB);
+        registerPatch("weiss_herb",          "Weiss Herb Patch",            FarmType.HERB);
+        registerPatch("guild_herb",          "Farming Guild Herb Patch",    FarmType.HERB);
+
+        registerPatch("lumbridge_tree",      "Lumbridge Tree Patch",        FarmType.TREE);
+        registerPatch("varrock_tree",        "Varrock Tree Patch",          FarmType.TREE);
+        registerPatch("falador_tree",        "Falador Tree Patch",          FarmType.TREE);
+        registerPatch("taverley_tree",       "Taverley Tree Patch",         FarmType.TREE);
+        registerPatch("gnome_tree",          "Gnome Stronghold Tree Patch", FarmType.TREE);
+        registerPatch("guild_tree",          "Farming Guild Tree Patch",    FarmType.TREE);
+
+        registerPatch("gnome_fruit",         "Gnome Stronghold Fruit Tree", FarmType.FRUIT_TREE);
+        registerPatch("catherby_fruit",      "Catherby Fruit Tree Patch",   FarmType.FRUIT_TREE);
+        registerPatch("brimhaven_fruit",     "Brimhaven Fruit Tree Patch",  FarmType.FRUIT_TREE);
+        registerPatch("lleyta_fruit",        "Lleyta Fruit Tree Patch",     FarmType.FRUIT_TREE);
+        registerPatch("village_fruit",       "Tree Gnome Village Fruit Tree",FarmType.FRUIT_TREE);
+        registerPatch("guild_fruit",         "Farming Guild Fruit Tree",    FarmType.FRUIT_TREE);
+
+        registerPatch("fossil_hardwood_1",   "Fossil Island Hardwood (1)",  FarmType.HARDWOOD_TREE);
+        registerPatch("fossil_hardwood_2",   "Fossil Island Hardwood (2)",  FarmType.HARDWOOD_TREE);
+        registerPatch("harmony_hardwood",    "Mos Le'Harmless Hardwood",    FarmType.HARDWOOD_TREE);
+
+        registerPatch("fossil_seaweed_1",    "Fossil Island Seaweed (1)",   FarmType.SEAWEED);
+        registerPatch("fossil_seaweed_2",    "Fossil Island Seaweed (2)",   FarmType.SEAWEED);
+
+        registerPatch("alkharid_cactus",     "Al Kharid Cactus Patch",      FarmType.CACTUS);
+        registerPatch("guild_cactus",        "Farming Guild Cactus Patch",  FarmType.CACTUS);
+
+        registerPatch("taibwo_calquat",      "Tai Bwo Wannai Calquat",      FarmType.CALQUAT);
+        registerPatch("prifddinas_crystal",  "Prifddinas Crystal Tree",     FarmType.CRYSTAL_TREE);
+        registerPatch("guild_celastrus",     "Farming Guild Celastrus",     FarmType.CELASTRUS);
+        registerPatch("guild_redwood",       "Farming Guild Redwood",       FarmType.REDWOOD);
+
+        registerPatch("lumbridge_hops",      "Lumbridge Hops Patch",        FarmType.HOPS);
+        registerPatch("yanille_hops",        "Yanille Hops Patch",          FarmType.HOPS);
+        registerPatch("seers_hops",          "Seers Village Hops Patch",    FarmType.HOPS);
+        registerPatch("entrana_hops",        "Entrana Hops Patch",          FarmType.HOPS);
+
+        registerPatch("rimmington_flower",   "Rimmington Flower Patch",     FarmType.FLOWER);
+        registerPatch("ardougne_flower",     "Ardougne Flower Patch",       FarmType.FLOWER);
+        registerPatch("falador_flower",      "Falador Flower Patch",        FarmType.FLOWER);
+        registerPatch("catherby_flower",     "Catherby Flower Patch",       FarmType.FLOWER);
+        registerPatch("morytania_flower",    "Morytania Flower Patch",      FarmType.FLOWER);
+        registerPatch("guild_flower",        "Farming Guild Flower Patch",  FarmType.FLOWER);
+
+        registerPatch("rimmington_allot",    "Rimmington Allotment",        FarmType.ALLOTMENT);
+        registerPatch("draynor_allot",       "Draynor Allotment",           FarmType.ALLOTMENT);
+        registerPatch("falador_allot",       "Falador Allotment",           FarmType.ALLOTMENT);
+        registerPatch("ardougne_allot",      "Ardougne Allotment",          FarmType.ALLOTMENT);
+        registerPatch("catherby_allot",      "Catherby Allotment",          FarmType.ALLOTMENT);
+        registerPatch("morytania_allot",     "Morytania Allotment",         FarmType.ALLOTMENT);
+        registerPatch("guild_allot",         "Farming Guild Allotment",     FarmType.ALLOTMENT);
+        registerPatch("harmony_allot",       "Harmony Island Allotment",    FarmType.ALLOTMENT);
+
+        registerPatch("rimmington_bush",     "Rimmington Bush Patch",       FarmType.BUSH);
+        registerPatch("ardougne_bush",       "Ardougne Bush Patch",         FarmType.BUSH);
+        registerPatch("etceteria_bush",      "Etceteria Bush Patch",        FarmType.BUSH);
+        registerPatch("varrock_bush",        "Varrock Bush Patch",          FarmType.BUSH);
+        registerPatch("guild_bush",          "Farming Guild Bush Patch",    FarmType.BUSH);
+
+        registerPatch("morytania_mushroom",  "Morytania Mushroom Patch",    FarmType.MUSHROOM);
+        registerPatch("draynor_belladonna",  "Draynor Manor Belladonna",    FarmType.BELLADONNA);
+    }
+
+    private void registerPatch(String key, String name, FarmType type)
+    {
+        patchRegistry.put(key, new PatchState(key, name, type));
+    }
+
+    // -------------------------------------------------------------------------
+    // State persistence (ConfigManager)
+    // -------------------------------------------------------------------------
+
+    private void loadSavedState()
+    {
+        for (PatchState ps : patchRegistry.values())
+        {
+            String readyStr = configManager.getConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_ready");
+            if (readyStr != null)
+            {
+                try { ps.readyAt = Long.parseLong(readyStr); } catch (NumberFormatException ignored) {}
+            }
+            String healthStr = configManager.getConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_health");
+            if (healthStr != null)
+            {
+                try { ps.health = HealthStatus.valueOf(healthStr); } catch (IllegalArgumentException ignored) {}
+            }
+            String warnedStr = configManager.getConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_warned");
+            ps.warningSent = "true".equals(warnedStr);
+        }
+    }
+
+    private void savePatchState(PatchState ps)
+    {
+        if (ps.readyAt > 0)
+        {
+            configManager.setConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_ready", ps.readyAt);
+            configManager.setConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_health", ps.health.name());
+            configManager.setConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_warned", ps.warningSent);
+        }
+        else
+        {
+            configManager.unsetConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_ready");
+            configManager.unsetConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_health");
+            configManager.unsetConfiguration(CONFIG_GROUP, "p_" + ps.patchKey + "_warned");
+        }
+    }
+
+    private void saveAllState()
+    {
+        for (PatchState ps : patchRegistry.values())
+        {
+            savePatchState(ps);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Chat message handling
     // -------------------------------------------------------------------------
 
     @Subscribe
     public void onChatMessage(ChatMessage event)
     {
-        // Planting messages come through as GAMEMESSAGE or SPAM
-        if (event.getType() != ChatMessageType.GAMEMESSAGE
-            && event.getType() != ChatMessageType.SPAM)
+        ChatMessageType type = event.getType();
+        if (type != ChatMessageType.GAMEMESSAGE && type != ChatMessageType.SPAM
+                && type != ChatMessageType.MESBOX)
+        {
             return;
-
-        String msg = event.getMessage().toLowerCase();
-
-        // All planting messages start with "you plant the"
-        if (!msg.contains("you plant the")) return;
-
-        FarmType type = detectFarmType(msg);
-        if (type == null) return;
-
-        // Find out which patch location the player is nearest to
-        String location = findNearestPatchName();
-        startTimer(type, location);
-    }
-
-    // -------------------------------------------------------------------------
-    // Local timer check — every 30 seconds
-    // -------------------------------------------------------------------------
-
-    @Schedule(period = 30, unit = ChronoUnit.SECONDS, asynchronous = true)
-    public void checkTimers()
-    {
-        Instant now = Instant.now();
-
-        for (FarmType type : FarmType.values())
-        {
-            Instant readyAt = activeTimers.get(type);
-            if (readyAt == null || now.isBefore(readyAt)) continue;
-
-            Instant alreadyNotified = notifiedAt.get(type);
-            if (alreadyNotified != null && alreadyNotified.equals(readyAt)) continue;
-
-            if (!isNotificationEnabled(type)) continue;
-
-            if (config.notifyOnlyWhenLoggedOut()
-                && client.getGameState() == GameState.LOGGED_IN) continue;
-
-            notifiedAt.put(type, readyAt);
-            sendWebhook(buildReadyMessage(type, readyAt));
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Config change listener
-    // -------------------------------------------------------------------------
-
-    @Subscribe
-    public void onConfigChanged(ConfigChanged event)
-    {
-        if (!event.getGroup().equals(CONFIG_GROUP)) return;
-
-        if ("sendTestMessage".equals(event.getKey()) && "true".equals(event.getNewValue()))
-        {
-            sendWebhook(buildMention() + "🌿 Farm Run Notifier test message — webhook is working!");
         }
 
-        if ("webhookUrl".equals(event.getKey()) || "discordUserId".equals(event.getKey()))
+        String msg = event.getMessage().toLowerCase().replaceAll("<[^>]+>", "");
+
+        // --- Planting detection ---
+        if (msg.contains("you plant") || msg.contains("you pot the"))
         {
-            syncAllToFirebase();
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Public API used by the panel
-    // -------------------------------------------------------------------------
-
-    /** Called by the sidebar panel Start button — no location known. */
-    public void startTimer(FarmType type)
-    {
-        startTimer(type, null);
-    }
-
-    /** Called internally when auto-detection fires, with an optional patch location. */
-    public void startTimer(FarmType type, String location)
-    {
-        Instant readyAt = Instant.now().plusSeconds(type.getGrowMinutes() * 60L);
-        activeTimers.put(type, readyAt);
-        notifiedAt.remove(type);
-
-        configManager.setConfiguration(CONFIG_GROUP, type.configKey(),
-            String.valueOf(readyAt.toEpochMilli()));
-
-        syncAllToFirebase();
-
-        // Announce the start to Discord
-        String locationPart = (location != null && !location.isBlank())
-            ? " at **" + location + "**" : "";
-        sendWebhook(buildMention()
-            + "🌱 **" + type.getDisplayName() + "** planted" + locationPart
-            + " — ready at " + TIME_FMT.format(readyAt) + ".");
-
-        log.debug("Timer started for {} (location: {}) — ready at {}",
-            type.getDisplayName(), location, TIME_FMT.format(readyAt));
-    }
-
-    public void resetTimer(FarmType type)
-    {
-        activeTimers.remove(type);
-        notifiedAt.remove(type);
-        configManager.unsetConfiguration(CONFIG_GROUP, type.configKey());
-        syncAllToFirebase();
-        log.debug("Timer reset for {}", type.getDisplayName());
-    }
-
-    public void sendTestWebhook()
-    {
-        sendWebhook(buildMention() + "🌿 Farm Run Notifier test message — webhook is working!");
-    }
-
-    public Map<FarmType, Instant> getActiveTimers()
-    {
-        return Collections.unmodifiableMap(activeTimers);
-    }
-
-    // -------------------------------------------------------------------------
-    // Location helper
-    // -------------------------------------------------------------------------
-
-    /**
-     * Finds the name of the nearest known farming patch to the player's
-     * current position. Returns null if no patch is within 15 tiles,
-     * or if the player is not logged in.
-     */
-    private String findNearestPatchName()
-    {
-        if (client.getGameState() != GameState.LOGGED_IN) return null;
-        if (client.getLocalPlayer() == null) return null;
-
-        WorldPoint playerPos = client.getLocalPlayer().getWorldLocation();
-        String nearest = null;
-        int nearestDist = Integer.MAX_VALUE;
-
-        for (Map.Entry<WorldPoint, String> entry : PATCH_LOCATIONS.entrySet())
-        {
-            int dist = entry.getKey().distanceTo(playerPos);
-            if (dist < nearestDist)
+            FarmType ft = detectFarmType(msg);
+            if (ft != null)
             {
-                nearestDist = dist;
-                nearest = entry.getValue();
+                PatchState ps = findNearestPatch(ft);
+                if (ps != null)
+                {
+                    startPatchTimer(ps);
+                }
             }
         }
 
-        // Only return a location if we're within 15 tiles of a known patch
-        return nearestDist <= 15 ? nearest : null;
-    }
-
-    // -------------------------------------------------------------------------
-    // Firebase sync
-    // -------------------------------------------------------------------------
-
-    private void syncAllToFirebase()
-    {
-        String webhookUrl = config.webhookUrl();
-        if (webhookUrl == null || webhookUrl.isBlank()) return;
-
-        StringBuilder fields = new StringBuilder("{\"fields\":{");
-
-        fields.append("\"discord_webhook_url\":{\"stringValue\":\"")
-              .append(escapeJson(webhookUrl)).append("\"},");
-
-        String userId = config.discordUserId();
-        fields.append("\"discord_user_id\":{\"stringValue\":\"")
-              .append(userId != null ? escapeJson(userId) : "").append("\"},");
-
-        for (FarmType type : FarmType.values())
+        // --- Harvest / clear detection ---
+        else if (isHarvestMessage(msg))
         {
-            Instant readyAt = activeTimers.get(type);
-            if (readyAt != null)
+            // Try to detect farm type from message content
+            FarmType ft = detectFarmType(msg);
+            PatchState ps = null;
+            if (ft != null)
             {
-                fields.append("\"").append(type.name()).append("\":")
-                      .append("{\"integerValue\":\"").append(readyAt.toEpochMilli()).append("\"},");
+                ps = findNearestPatch(ft);
             }
             else
             {
-                fields.append("\"").append(type.name()).append("\":")
-                      .append("{\"nullValue\":null},");
+                ps = findNearestActivePatch();
+            }
+            if (ps != null && ps.isActive())
+            {
+                clearPatchTimer(ps, true);
             }
         }
 
-        fields.deleteCharAt(fields.length() - 1);
-        fields.append("}}");
-
-        String url = String.format(FIRESTORE_DOC_URL, userKey);
-
-        RequestBody body = RequestBody.create(
-            MediaType.get("application/json; charset=utf-8"),
-            fields.toString()
-        );
-
-        Request request = new Request.Builder().url(url).patch(body).build();
-
-        okHttpClient.newCall(request).enqueue(new Callback()
+        // --- Health change detection ---
+        else if (msg.contains("is diseased") || msg.contains("has become diseased"))
         {
-            @Override
-            public void onFailure(Call call, IOException e)
+            PatchState ps = findNearestActivePatch();
+            if (ps != null)
             {
-                log.error("Firebase sync failed: {}", e.getMessage());
+                updatePatchHealth(ps, HealthStatus.DISEASED);
             }
-
-            @Override
-            public void onResponse(Call call, Response response) throws IOException
-            {
-                try (response)
-                {
-                    if (!response.isSuccessful())
-                        log.error("Firebase PATCH HTTP {}: {}", response.code(), response.message());
-                }
-            }
-        });
-    }
-
-    // -------------------------------------------------------------------------
-    // Discord webhook
-    // -------------------------------------------------------------------------
-
-    private void sendWebhook(String message)
-    {
-        String url = config.webhookUrl();
-        if (url == null || url.isBlank()) return;
-
-        String json = "{\"content\": \"" + escapeJson(message) + "\"}";
-
-        RequestBody body = RequestBody.create(
-            MediaType.get("application/json; charset=utf-8"),
-            json
-        );
-
-        Request request = new Request.Builder().url(url).post(body).build();
-
-        okHttpClient.newCall(request).enqueue(new Callback()
+        }
+        else if (msg.contains("has died") || msg.contains("the crop has died"))
         {
-            @Override
-            public void onFailure(Call call, IOException e)
+            PatchState ps = findNearestActivePatch();
+            if (ps != null)
             {
-                log.error("Webhook failed: {}", e.getMessage());
+                updatePatchHealth(ps, HealthStatus.DEAD);
+                clearPatchTimer(ps, false);
             }
-
-            @Override
-            public void onResponse(Call call, Response response) throws IOException
-            {
-                try (response)
-                {
-                    if (!response.isSuccessful())
-                        log.error("Webhook HTTP {}: {}", response.code(), response.message());
-                }
-            }
-        });
-    }
-
-    // -------------------------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------------------------
-
-    private String buildReadyMessage(FarmType type, Instant readyAt)
-    {
-        return buildMention() + "🌿 **" + type.getDisplayName() + "** are ready to harvest! "
-            + "(Timer expired at " + TIME_FMT.format(readyAt) + ")";
-    }
-
-    private String buildMention()
-    {
-        String userId = config.discordUserId();
-        return (userId != null && !userId.isBlank()) ? "<@" + userId.trim() + "> " : "";
-    }
-
-    private String getOrCreateUserKey()
-    {
-        String existing = configManager.getConfiguration(CONFIG_GROUP, "userKey");
-        if (existing != null && !existing.isBlank()) return existing.trim();
-
-        String newKey = UUID.randomUUID().toString();
-        configManager.setConfiguration(CONFIG_GROUP, "userKey", newKey);
-        log.info("Generated new Farm Run Notifier user key: {}", newKey);
-        return newKey;
-    }
-
-    private void loadTimersFromConfig()
-    {
-        for (FarmType type : FarmType.values())
+        }
+        else if (msg.contains("has been cured") || msg.contains("is healthy")
+                || msg.contains("growing well") || msg.contains("you cure"))
         {
-            String raw = configManager.getConfiguration(CONFIG_GROUP, type.configKey());
-            if (raw == null || raw.isBlank()) continue;
-            try
+            PatchState ps = findNearestActivePatch();
+            if (ps != null && ps.health == HealthStatus.DISEASED)
             {
-                activeTimers.put(type, Instant.ofEpochMilli(Long.parseLong(raw.trim())));
-            }
-            catch (NumberFormatException e)
-            {
-                log.warn("Bad saved timer for {}: {}", type.getDisplayName(), raw);
+                updatePatchHealth(ps, HealthStatus.HEALTHY);
             }
         }
     }
 
-    private boolean isNotificationEnabled(FarmType type)
+    private boolean isHarvestMessage(String msg)
+    {
+        return msg.contains("you harvest")
+                || msg.contains("you've cleared")
+                || msg.contains("you clear the")
+                || msg.contains("successfully completed")
+                || msg.contains("the patch has been cleared");
+    }
+
+    // -------------------------------------------------------------------------
+    // Periodic tick (every second via Swing timer)
+    // -------------------------------------------------------------------------
+
+    private void onTick()
+    {
+        long now = System.currentTimeMillis();
+
+        for (PatchState ps : patchRegistry.values())
+        {
+            if (!ps.isActive()) continue;
+
+            // Fire ready notification
+            if (now >= ps.readyAt)
+            {
+                if (isNotifyEnabled(ps.farmType))
+                {
+                    boolean loggedIn = client.getGameState() == GameState.LOGGED_IN;
+                    if (!config.notifyOnlyWhenLoggedOut() || !loggedIn)
+                    {
+                        sendDiscordWebhook(buildReadyMessage(ps));
+                    }
+                }
+                clearPatchTimer(ps, false);
+                continue;
+            }
+
+            // Fire warning notification (before ready)
+            if (config.notifyBeforeReady() && !ps.warningSent)
+            {
+                long warningAt = ps.readyAt - (long) config.minutesBefore() * 60_000L;
+                if (now >= warningAt)
+                {
+                    if (isNotifyEnabled(ps.farmType))
+                    {
+                        boolean loggedIn = client.getGameState() == GameState.LOGGED_IN;
+                        if (!config.notifyOnlyWhenLoggedOut() || !loggedIn)
+                        {
+                            sendDiscordWebhook(buildWarningMessage(ps));
+                        }
+                    }
+                    ps.warningSent = true;
+                    savePatchState(ps);
+                    syncToFirebase();
+                }
+            }
+        }
+
+        // Update panel countdown labels
+        SwingUtilities.invokeLater(() -> {
+            if (panel != null) panel.refresh();
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Timer management (public so panel can call them)
+    // -------------------------------------------------------------------------
+
+    public void startPatchTimer(PatchState ps)
+    {
+        long now = System.currentTimeMillis();
+        ps.readyAt = now + (long) ps.farmType.getGrowthMinutes() * 60_000L;
+        ps.health = HealthStatus.HEALTHY;
+        ps.warningSent = false;
+        savePatchState(ps);
+        syncToFirebase();
+        sendDiscordWebhook(buildStartMessage(ps));
+        log.info("Timer started: {} — ready in {} min", ps.displayName, ps.farmType.getGrowthMinutes());
+    }
+
+    public void clearPatchTimer(PatchState ps, boolean harvested)
+    {
+        log.info("Timer cleared: {} (harvested={})", ps.displayName, harvested);
+        ps.readyAt = 0;
+        ps.health = HealthStatus.HEALTHY;
+        ps.warningSent = false;
+        savePatchState(ps);
+        syncToFirebase();
+    }
+
+    private void updatePatchHealth(PatchState ps, HealthStatus newHealth)
+    {
+        if (ps.health == newHealth) return;
+        ps.health = newHealth;
+        savePatchState(ps);
+        syncToFirebase();
+
+        String emoji = newHealth == HealthStatus.DISEASED ? "🤒" : "💀";
+        String status = newHealth == HealthStatus.DISEASED ? "diseased" : "dead";
+        sendDiscordWebhook(buildMention() + emoji + " **" + ps.displayName + "** is " + status + "!");
+        log.info("Health update: {} → {}", ps.displayName, newHealth);
+    }
+
+    // -------------------------------------------------------------------------
+    // Patch location helpers
+    // -------------------------------------------------------------------------
+
+    private PatchState findNearestPatch(FarmType type)
+    {
+        WorldPoint player = getPlayerLocation();
+        if (player == null) return null;
+
+        PatchState best = null;
+        int bestDist = Integer.MAX_VALUE;
+
+        for (Map.Entry<WorldPoint, String> entry : LOCATION_INDEX.entrySet())
+        {
+            PatchState ps = patchRegistry.get(entry.getValue());
+            if (ps == null || ps.farmType != type) continue;
+
+            int dist = player.distanceTo(entry.getKey());
+            if (dist < bestDist && dist <= NEARBY_TILES)
+            {
+                bestDist = dist;
+                best = ps;
+            }
+        }
+        return best;
+    }
+
+    private PatchState findNearestActivePatch()
+    {
+        WorldPoint player = getPlayerLocation();
+        if (player == null) return null;
+
+        PatchState best = null;
+        int bestDist = Integer.MAX_VALUE;
+
+        for (Map.Entry<WorldPoint, String> entry : LOCATION_INDEX.entrySet())
+        {
+            PatchState ps = patchRegistry.get(entry.getValue());
+            if (ps == null || !ps.isActive()) continue;
+
+            int dist = player.distanceTo(entry.getKey());
+            if (dist < bestDist && dist <= NEARBY_TILES)
+            {
+                bestDist = dist;
+                best = ps;
+            }
+        }
+        return best;
+    }
+
+    private WorldPoint getPlayerLocation()
+    {
+        if (client.getGameState() != GameState.LOGGED_IN) return null;
+        return client.getLocalPlayer() != null ? client.getLocalPlayer().getWorldLocation() : null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Farm type detection from chat message
+    // -------------------------------------------------------------------------
+
+    private FarmType detectFarmType(String msg)
+    {
+        for (Map.Entry<String, FarmType> e : PLANT_KEYWORDS.entrySet())
+        {
+            if (msg.contains(e.getKey()))
+            {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Notification enabled check
+    // -------------------------------------------------------------------------
+
+    private boolean isNotifyEnabled(FarmType type)
     {
         switch (type)
         {
@@ -506,10 +721,182 @@ public class FarmNotifierPlugin extends Plugin
             case SEAWEED:       return config.notifySeaweed();
             case CACTUS:        return config.notifyCactus();
             case CALQUAT:       return config.notifyCalquat();
+            case CRYSTAL_TREE:  return config.notifyCelastrus(); // reuse
             case CELASTRUS:     return config.notifyCelastrus();
             case REDWOOD:       return config.notifyRedwood();
+            case HOPS:          return config.notifyHops();
+            case FLOWER:        return config.notifyFlower();
+            case ALLOTMENT:     return config.notifyAllotment();
+            case BUSH:          return config.notifyBush();
+            case MUSHROOM:      return config.notifyMushroom();
+            case BELLADONNA:    return config.notifyBelladonna();
             default:            return false;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Discord message builders
+    // -------------------------------------------------------------------------
+
+    private String buildMention()
+    {
+        String uid = config.discordUserId().trim();
+        return uid.isEmpty() ? "" : "<@" + uid + "> ";
+    }
+
+    private String buildStartMessage(PatchState ps)
+    {
+        return buildMention() + "🌱 **" + ps.displayName + "** planted — ready in "
+                + ps.farmType.getGrowthMinutes() + " minutes.";
+    }
+
+    private String buildReadyMessage(PatchState ps)
+    {
+        return buildMention() + "🌿 **" + ps.displayName + "** is ready to harvest!";
+    }
+
+    private String buildWarningMessage(PatchState ps)
+    {
+        return buildMention() + "⏰ **" + ps.displayName + "** will be ready in "
+                + config.minutesBefore() + " minutes.";
+    }
+
+    // -------------------------------------------------------------------------
+    // Discord webhook
+    // -------------------------------------------------------------------------
+
+    private void sendDiscordWebhook(String message)
+    {
+        String webhookUrl = config.webhookUrl().trim();
+        if (webhookUrl.isEmpty()) return;
+
+        new Thread(() -> {
+            try
+            {
+                byte[] body = ("{\"content\":\"" + escapeJson(message) + "\"}").getBytes(StandardCharsets.UTF_8);
+                HttpURLConnection conn = (HttpURLConnection) new URL(webhookUrl).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("User-Agent", "FarmRunNotifier/1.0");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                try (OutputStream os = conn.getOutputStream())
+                {
+                    os.write(body);
+                }
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300)
+                {
+                    log.warn("Discord webhook returned HTTP {}", code);
+                }
+            }
+            catch (IOException e)
+            {
+                log.warn("Failed to send Discord webhook: {}", e.getMessage());
+            }
+        }, "FarmNotifier-Discord").start();
+    }
+
+    // -------------------------------------------------------------------------
+    // Firebase sync
+    // -------------------------------------------------------------------------
+
+    private static final MediaType JSON_TYPE = MediaType.parse("application/json; charset=utf-8");
+
+    private void syncToFirebase()
+    {
+        String webhookUrl = config.webhookUrl().trim();
+        if (webhookUrl.isEmpty()) return;
+
+        // Snapshot active patches on the calling thread before handing off
+        List<PatchState> active = new ArrayList<>();
+        for (PatchState ps : patchRegistry.values())
+        {
+            if (ps.isActive()) active.add(ps);
+        }
+
+        final String webhookSnapshot = webhookUrl;
+        final String discordUid      = config.discordUserId().trim();
+        final int    notifyMins      = config.notifyBeforeReady() ? config.minutesBefore() : 0;
+
+        new Thread(() -> {
+            try
+            {
+                String url = "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID
+                        + "/databases/(default)/documents/farmtimers/" + userKey;
+
+                StringBuilder fields = new StringBuilder();
+                fields.append("{\"fields\":{");
+                appendStr(fields, "discord_webhook_url", webhookSnapshot);
+                fields.append(",");
+                appendStr(fields, "discord_user_id", discordUid);
+                fields.append(",");
+                appendInt(fields, "notify_minutes_before", notifyMins);
+
+                for (PatchState ps : active)
+                {
+                    String k = "p_" + ps.patchKey;
+                    fields.append(",");
+                    appendInt(fields, k + "_ready", ps.readyAt);
+                    fields.append(",");
+                    appendStr(fields, k + "_health", ps.health.name());
+                    fields.append(",");
+                    appendBool(fields, k + "_warned", ps.warningSent);
+                }
+                fields.append("}}");
+
+                RequestBody body = RequestBody.create(JSON_TYPE, fields.toString());
+                Request request = new Request.Builder()
+                        .url(url)
+                        .patch(body)
+                        .build();
+
+                try (Response response = okHttpClient.newCall(request).execute())
+                {
+                    log.info("Firebase sync: HTTP {} ({} active patches)", response.code(), active.size());
+                    if (!response.isSuccessful() && response.body() != null)
+                    {
+                        log.warn("Firebase sync error: {}", response.body().string());
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                log.warn("Firebase sync failed: {}", e.getMessage());
+            }
+        }, "FarmNotifier-Firebase").start();
+    }
+
+    // -------------------------------------------------------------------------
+    // Config change handler
+    // -------------------------------------------------------------------------
+
+    @Subscribe
+    public void onConfigChanged(ConfigChanged event)
+    {
+        if (!CONFIG_GROUP.equals(event.getGroup())) return;
+
+        if ("sendTestMessage".equals(event.getKey()) && "true".equals(event.getNewValue()))
+        {
+            sendDiscordWebhook(buildMention() + "✅ Farm Run Notifier is connected and working!");
+            syncToFirebase();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private String getOrCreateUserKey()
+    {
+        String key = configManager.getConfiguration(CONFIG_GROUP, "userKey");
+        if (key == null || key.isEmpty())
+        {
+            key = UUID.randomUUID().toString();
+            configManager.setConfiguration(CONFIG_GROUP, "userKey", key);
+        }
+        return key;
     }
 
     private static String escapeJson(String s)
@@ -520,16 +907,27 @@ public class FarmNotifierPlugin extends Plugin
                 .replace("\r", "\\r");
     }
 
-    private BufferedImage loadIcon()
+    private static void appendStr(StringBuilder sb, String key, String value)
     {
-        try
-        {
-            return ImageUtil.loadImageResource(getClass(), "/skill_icons_small/farming.png");
-        }
-        catch (Exception e)
-        {
-            return new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
-        }
+        sb.append("\"").append(key).append("\":{\"stringValue\":\"")
+                .append(escapeJson(value)).append("\"}");
+    }
+
+    private static void appendInt(StringBuilder sb, String key, long value)
+    {
+        sb.append("\"").append(key).append("\":{\"integerValue\":\"")
+                .append(value).append("\"}");
+    }
+
+    private static void appendBool(StringBuilder sb, String key, boolean value)
+    {
+        sb.append("\"").append(key).append("\":{\"booleanValue\":")
+                .append(value).append("}");
+    }
+
+    private static void appendNull(StringBuilder sb, String key)
+    {
+        sb.append("\"").append(key).append("\":{\"nullValue\":null}");
     }
 
     @Provides

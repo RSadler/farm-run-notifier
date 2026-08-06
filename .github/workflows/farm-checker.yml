@@ -1,9 +1,7 @@
 name: Farm Run Checker
 
-  on:
-    workflow_dispatch:
- 
-    # Allows manual trigger from the GitHub Actions tab for testing
+on:
+  workflow_dispatch:
 
 jobs:
   check-timers:
